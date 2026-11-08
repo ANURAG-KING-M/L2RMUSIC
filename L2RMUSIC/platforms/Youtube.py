@@ -18,8 +18,8 @@ from L2RMUSIC.utils.formatters import time_to_seconds
 # ==========================================
 PLAYLIST_ID = int(os.getenv("PLAYLIST_ID", "-1003616869403"))
 MONGO_DB_URI = os.getenv("MONGO_DB_URI", "mongodb+srv://BWFMUSIC:BWFMUSIC@cluster0.xwnup2l.mongodb.net/?retryWrites=true&w=majority")
-SHRUTI_API_URL = os.getenv("SHRUTI_API_URL", "https://api.shrutibots.site")
-SHRUTI_API_KEY = os.getenv("SHRUTI_API_KEY", "ShrutiBots7EhoL3cMjnYD3VEhQDIA")
+SHRUTI_API_URL = os.getenv("SHRUTI_API_URL", "http://api01.shrutibots.site")
+SHRUTI_API_KEY = os.getenv("SHRUTI_API_KEY", "ShrutiBotsytOIHCWN0qG8zxmU4dJr)
 DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "downloads")
 COOKIES_FILE = os.getenv("COOKIES_FILE", "cookies.txt")
 # True = pehle channel cache check karo (fast), phir API/yt-dlp
