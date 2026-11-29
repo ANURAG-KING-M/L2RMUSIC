@@ -14,16 +14,16 @@ from L2RMUSIC import LOGGER, app
 from L2RMUSIC.utils.formatters import time_to_seconds
 
 # ==========================================
-# CONFIG
+# CONFIG  (secrets sirf environment se lo!)
 # ==========================================
-PLAYLIST_ID = int(os.getenv("PLAYLIST_ID", "-1003616869403"))
+PLAYLIST_ID = int(os.getenv("PLAYLIST_ID", "-1006012545284"))
 MONGO_DB_URI = os.getenv("MONGO_DB_URI", "mongodb+srv://BWFMUSIC:BWFMUSIC@cluster0.xwnup2l.mongodb.net/?retryWrites=true&w=majority")
 SHRUTI_API_URL = os.getenv("SHRUTI_API_URL", "http://201.18.222.133")
 SHRUTI_API_KEY = os.getenv("SHRUTI_API_KEY", "INFLEX37954428D")
 DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR", "downloads")
-# True = pehle channel cache check karo (fast), phir API
+COOKIES_FILE = os.getenv("COOKIES_FILE", "cookies.txt")
+# True = pehle channel cache check karo (fast), phir API/yt-dlp
 CACHE_FIRST = os.getenv("CACHE_FIRST", "False").lower() == "true"
-API_RETRIES = 2
 
 MIN_SIZE = 2048
 DEFAULT_THUMB = "https://telegra.ph/file/default.jpg"
@@ -49,10 +49,10 @@ os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 # ==========================================
 # INTERNAL STATE
 # ==========================================
-_locks: dict = {}
-_uploaded: set = set()
-_preloading: set = set()
-_tasks: set = set()
+_locks: dict = {}            # per-video download lock
+_uploaded: set = set()       # db_ids already in channel (memory)
+_preloading: set = set()     # videos currently preloading
+_tasks: set = set()          # keep task refs so they aren't GC'd
 _channel_ready = False
 
 VIDEO_ID_RE = re.compile(
@@ -68,6 +68,7 @@ def _spawn(coro):
 
 
 def extract_video_id(link: str) -> Optional[str]:
+    """Extract video ID from various YouTube URL formats (or a bare ID)."""
     if not link:
         return None
     link = link.strip()
@@ -92,6 +93,7 @@ def _safe_remove(path: str):
 
 
 async def _ensure_channel() -> bool:
+    """Resolve the cache channel once so Pyrogram knows the peer."""
     global _channel_ready
     if _channel_ready:
         return True
@@ -141,8 +143,42 @@ async def _api_download(vid_id: str, is_video: bool) -> Optional[str]:
     return None
 
 
+async def _ytdlp_download(vid_id: str, is_video: bool) -> Optional[str]:
+    """Source 2: yt-dlp (cookies agar cookies.txt maujood ho)."""
+    link = f"https://www.youtube.com/watch?v={vid_id}"
+    opts = {
+        "format": (
+            "best[height<=720][ext=mp4]/best[ext=mp4]/best"
+            if is_video
+            else "bestaudio[ext=m4a]/bestaudio/best"
+        ),
+        "outtmpl": os.path.join(DOWNLOAD_DIR, f"{vid_id}.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "geo_bypass": True,
+    }
+    if COOKIES_FILE and os.path.exists(COOKIES_FILE):
+        opts["cookiefile"] = COOKIES_FILE
+
+    def _run():
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(link, download=True)
+            return ydl.prepare_filename(info)
+
+    try:
+        logger.info(f"🔄 yt-dlp: {vid_id}")
+        loop = asyncio.get_running_loop()
+        path = await loop.run_in_executor(None, _run)
+        if _ok(path):
+            return path
+    except Exception as e:
+        logger.error(f"yt-dlp failed: {e}")
+    return None
+
+
 async def _channel_fetch(vid_id: str, is_video: bool) -> Optional[str]:
-    """Source 2: pehle se channel mein saved file."""
+    """Source 3: pehle se channel mein saved file."""
     if not await _ensure_channel():
         return None
 
@@ -159,7 +195,7 @@ async def _channel_fetch(vid_id: str, is_video: bool) -> Optional[str]:
             logger.warning(f"Cache DB lookup failed: {e}")
 
     # b) DB mein na ho to channel mein caption (ID) se search
-    if not msg or msg.empty:
+    if (not msg or msg.empty):
         try:
             async for m in app.search_messages(PLAYLIST_ID, query=vid_id, limit=5):
                 if m.video if is_video else (m.audio or m.document or m.voice):
@@ -201,6 +237,7 @@ async def _fetch_title(vid_id: str) -> str:
 
 
 async def _upload_to_cache(vid_id: str, file_path: str, title: Optional[str], is_video: bool):
+    """Channel mein upload karo + DB mein message id save karo."""
     db_id = f"{vid_id}_video" if is_video else vid_id
     if db_id in _uploaded or not _ok(file_path):
         return
@@ -253,8 +290,8 @@ async def _upload_to_cache(vid_id: str, file_path: str, title: Optional[str], is
 # ==========================================
 async def fetch_media(vid_id: str, is_video: bool = False, title: Optional[str] = None) -> Optional[str]:
     """
-    local -> (channel if CACHE_FIRST) -> API (retry) -> channel
-    No cookies, no yt-dlp download. YouTube se koi lena-dena nahi.
+    local -> (channel if CACHE_FIRST) -> API -> yt-dlp(cookies) -> channel
+    Successful download hamesha channel mein bhi save hota hai.
     """
     key = f"{vid_id}_{'v' if is_video else 'a'}"
     lock = _locks.setdefault(key, asyncio.Lock())
@@ -271,18 +308,18 @@ async def fetch_media(vid_id: str, is_video: bool = False, title: Optional[str] 
             if path:
                 return path
 
-        # 3. API (retry)
-        for attempt in range(API_RETRIES):
-            path = await _api_download(vid_id, is_video)
-            if path:
-                _spawn(_upload_to_cache(vid_id, path, title, is_video))
-                return path
-            if attempt < API_RETRIES - 1:
-                await asyncio.sleep(1)
+        # 3. API
+        path = await _api_download(vid_id, is_video)
+        # 4. yt-dlp + cookies
+        if not path:
+            path = await _ytdlp_download(vid_id, is_video)
 
-        # 4. API fail/crash -> channel se uthao
+        if path:
+            _spawn(_upload_to_cache(vid_id, path, title, is_video))
+            return path
+
+        # 5. Last resort: channel
         if not CACHE_FIRST:
-            logger.warning(f"API failed for {vid_id}, channel se try kar raha hu")
             path = await _channel_fetch(vid_id, is_video)
             if path:
                 return path
@@ -294,10 +331,11 @@ async def fetch_media(vid_id: str, is_video: bool = False, title: Optional[str] 
 def _find_file_static(vid_id: str, is_video: bool = False) -> Optional[str]:
     if not os.path.exists(DOWNLOAD_DIR):
         return None
+    first = "mp4" if is_video else "mp3"
+    exts = [first] + [e for e in ("m4a", "webm", "mp3", "mp4") if e != first]
+    # video ke liye audio-only file na uthao aur vice versa
     if is_video:
         exts = ["mp4", "webm"]
-    else:
-        exts = ["mp3", "m4a", "webm"]
     for ext in exts:
         p = os.path.join(DOWNLOAD_DIR, f"{vid_id}.{ext}")
         if os.path.exists(p):
@@ -417,7 +455,7 @@ class YouTubeAPI:
                 thumbnail = result["thumbnails"][0]["url"].split("?")[0]
                 vidid = result["id"]
                 duration_sec = int(time_to_seconds(duration_min)) if duration_min else 0
-                schedule_preload(vidid)
+                schedule_preload(vidid)  # channel mein pehle se save
                 return title, duration_min, duration_sec, thumbnail, vidid
         except Exception as e:
             logger.error(f"details error: {e}")
@@ -472,7 +510,7 @@ class YouTubeAPI:
             results = VideosSearch(link, limit=1)
             for result in (await results.next())["result"]:
                 vidid = result["id"]
-                schedule_preload(vidid)
+                schedule_preload(vidid)  # channel mein pehle se save
                 return {
                     "title": result["title"],
                     "link": result["link"],
@@ -487,6 +525,8 @@ class YouTubeAPI:
     async def formats(self, link: str, videoid: Union[bool, str] = None):
         link = self._clean(link, videoid)
         ytdl_opts = {"quiet": True, "no_warnings": True}
+        if COOKIES_FILE and os.path.exists(COOKIES_FILE):
+            ytdl_opts["cookiefile"] = COOKIES_FILE
 
         def _get_formats():
             with yt_dlp.YoutubeDL(ytdl_opts) as ydl:
